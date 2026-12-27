@@ -1,6 +1,14 @@
 # What the audit finds in each case, with --persona auditor: one line per
 # finding, as line:column severity confidence persona label, or none.
-# tp cases are true positives, tn cases true negatives.
+#
+# tp true positive:  a problem, reported
+# tn true negative:  no problem, not reported
+# fp false positive: no problem, but reported (known bug)
+# fn false negative: a problem, but not reported (known gap)
+
+[fn01_library_class]
+# should: 6:20 high high regular built-in
+none
 
 [tn01_agents]
 none
@@ -15,6 +23,9 @@ none
 none
 
 [tn05_ignore_comment]
+none
+
+[tn06_other_named_arguments]
 none
 
 [tp01_agent_label]
@@ -44,3 +55,7 @@ none
 
 [tp08_shared_library]
 3:10 high high regular master
+
+[tp09_other_agent_types]
+7:27 high high regular master
+16:31 high high regular built-in

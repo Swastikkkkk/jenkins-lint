@@ -1,7 +1,23 @@
 # What the audit finds in each case, with --persona auditor: one line per
 # finding, as line:column severity confidence persona, then the first word
 # of the message, or none.
-# tp cases are true positives, tn cases true negatives.
+#
+# tp true positive:  a problem, reported
+# tn true negative:  no problem, not reported
+# fp false positive: no problem, but reported (known bug)
+# fn false negative: a problem, but not reported (known gap)
+
+[fn01_library_class]
+# should: 5:15 medium high pedantic input
+none
+
+[fn02_null_submitter]
+# should: 3:5 medium high pedantic input
+none
+
+[fp01_submitter_in_a_map]
+3:5 medium high pedantic input
+5:5 medium high pedantic input
 
 [tn01_submitter]
 none
@@ -30,3 +46,7 @@ none
 
 [tp05_shared_library]
 4:9 medium high pedantic input
+
+[tp06_not_a_submitter]
+3:5 medium high pedantic input
+4:5 medium high pedantic input
