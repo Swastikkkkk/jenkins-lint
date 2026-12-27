@@ -166,7 +166,7 @@ impl Parser {
         let start = self.expect("(")?.pos;
         let mut params = Vec::new();
         let mut name = None;
-        // Nesting of `( )`, which ends the list, and of `[ ]` and `< >`.
+        // Nesting of `( )`, which ends the list, and of `[ ]`, `{ }` and `< >`.
         let mut parens = 1;
         let mut depth = 0usize;
         let mut in_default = false;
@@ -184,14 +184,29 @@ impl Parser {
                     }
                 }
                 _ if parens > 1 => {}
-                TokKind::Punct("[") => depth += 1,
-                TokKind::Punct("]") => depth = depth.saturating_sub(1),
+                // `config[:]` and `a/b` are not parameters.
+                TokKind::Punct("[") if !in_default && !self.peek().is_punct("]") => {
+                    return Err(self.unexpected("']'"));
+                }
+                TokKind::Punct(":" | "/" | ";" | "{" | "+" | "-") if !in_default && depth == 0 => {
+                    self.i -= 1;
+                    return Err(self.unexpected("',' or ')'"));
+                }
+                TokKind::Punct("[" | "{") => depth += 1,
+                TokKind::Punct("]" | "}") => depth = depth.saturating_sub(1),
                 TokKind::Punct("<") if !in_default => depth += 1,
                 TokKind::Punct(">") if !in_default => depth = depth.saturating_sub(1),
                 TokKind::Punct("=") if depth == 0 => in_default = true,
                 TokKind::Punct(",") if depth == 0 => {
                     params.extend(name.take());
                     in_default = false;
+                    if self.peek().is_punct(")") {
+                        return Err(self.unexpected("a parameter"));
+                    }
+                }
+                TokKind::Ident(n) if n == "in" && !in_default => {
+                    self.i -= 1;
+                    return Err(self.unexpected("a parameter"));
                 }
                 TokKind::Ident(n) if depth == 0 && !in_default => name = Some(n),
                 _ => {}
@@ -208,9 +223,16 @@ impl Parser {
     /// Parse statements until `}` (when `close` is Some) or end of file.
     fn stmts_until(&mut self, close: Option<Pos>) -> PResult<Vec<Stmt>> {
         let mut out = Vec::new();
+        let mut misplaced = None;
         loop {
             while self.eat(";") {}
             if self.peek().is_punct("}") {
+                if let Some(pos) = misplaced {
+                    return Err(Diagnostic::error(
+                        pos,
+                        "Method definition not expected here: define the method outside this block, or use a closure, `def name = { ... }`",
+                    ));
+                }
                 if close.is_some() {
                     return Ok(out);
                 }
@@ -223,6 +245,9 @@ impl Parser {
                 return Ok(out);
             }
             let stmt = self.stmt()?;
+            if let (Stmt::MethodDef { pos, .. }, true, None) = (&stmt, close.is_some(), misplaced) {
+                misplaced = Some(*pos);
+            }
             out.push(stmt);
             let t = self.peek();
             if !(t.nl_before || t.is_punct(";") || t.is_punct("}") || matches!(t.kind, TokKind::Eof)) {
@@ -355,8 +380,9 @@ impl Parser {
                     },
                 ));
             }
+            // `{ -> ... }()` calls it.
             let e = self.closure()?;
-            return Ok(Stmt::Expr(e));
+            return Ok(Stmt::Expr(self.postfix(e)?));
         }
         if t.is_punct("(") && self.looks_like_multi_assign() {
             return self.multi_assign();
@@ -377,7 +403,13 @@ impl Parser {
             "if" => {
                 self.next();
                 self.expect("(")?;
-                let cond = self.grouped(true, |p| p.expr())?;
+                let cond = self.grouped(true, |p| p.ternary())?;
+                if self.peek().is_punct("=") {
+                    return Err(Diagnostic::error(
+                        self.peek().pos,
+                        "Unexpected '=': an if condition cannot assign, use == to compare",
+                    ));
+                }
                 self.expect(")")?;
                 let mut bodies = vec![self.body()?];
                 if self.peek().is_ident("else") {
@@ -524,6 +556,16 @@ impl Parser {
             }
             _ if word == "def" || MODIFIERS.contains(&word.as_str()) => self.declaration(pos),
             _ if self.looks_like_typed_decl() => self.declaration(pos),
+            // Groovy takes a capitalized name before a string for a type:
+            // `Maven 'M3'` does not compile, though `Maven "${m}"` does.
+            w if w.starts_with(|c: char| c.is_uppercase())
+                && matches!(&self.peek_at(1).kind, TokKind::Str { interp: false, .. })
+                && !self.peek_at(1).nl_before
+                && !self.peek_at(2).is_punct("(") =>
+            {
+                self.next();
+                Err(self.unexpected("'(': Groovy reads a capitalized name before a string as a type, so call it with parentheses"))
+            }
             _ if self.peek_at(1).is_punct(":") && !self.peek_at(1).nl_before && word != "default" => {
                 // Statement label: `outer: for (...)`, or `outer:` on a
                 // line of its own before the statement it names.
@@ -688,7 +730,7 @@ impl Parser {
         let mut name = None;
         let mut kind = String::new();
         while !self.peek().is_punct("{") {
-            if self.at_eof() {
+            if self.at_eof() || self.peek().is_punct(":") {
                 return Err(self.unexpected("'{'"));
             }
             if let TokKind::Ident(n) = self.next().kind {
@@ -879,8 +921,12 @@ impl Parser {
 
     fn declaration(&mut self, pos: Pos) -> PResult<Stmt> {
         let mut saw_def = false;
-        while let Some(w) = self.ident_name() {
-            if w == "def" || MODIFIERS.contains(&w.as_str()) {
+        loop {
+            if self.peek().is_punct("@") {
+                // `static @Field x = 1`
+                self.annotation()?;
+                saw_def = true;
+            } else if self.ident_name().is_some_and(|w| w == "def" || MODIFIERS.contains(&w.as_str())) {
                 saw_def = true;
                 self.next();
             } else {
@@ -918,6 +964,9 @@ impl Parser {
             self.skip_type()?;
         }
         let name_at = self.i;
+        if self.ident_name().is_some_and(|n| n == "in" || PRIMITIVES.contains(&n.as_str())) {
+            return Err(self.unexpected("a name"));
+        }
         let (name, quoted) = match self.next().kind {
             TokKind::Ident(n) => (n, false),
             TokKind::Str { value, .. } => (value, true),
@@ -1087,9 +1136,15 @@ impl Parser {
         match &t.kind {
             TokKind::Ident(n) => !NON_ARG_IDENTS.contains(&n.as_str()),
             TokKind::Str { .. } | TokKind::Num(_) => true,
+            // `f [:]` passes an empty Map.
+            TokKind::Punct("[") => self.empty_map_ahead(),
             TokKind::Punct(p) => matches!(*p, "!" | "~"),
             TokKind::Eof => false,
         }
+    }
+
+    fn empty_map_ahead(&self) -> bool {
+        self.peek().is_punct("[") && self.peek_at(1).is_punct(":") && self.peek_at(2).is_punct("]")
     }
 
     /// The argument of a name in a command chain may also start with a
@@ -1128,6 +1183,7 @@ impl Parser {
                 let arg = self.ternary()?;
                 let arg = match self.peek().kind {
                     TokKind::Punct(p) if ASSIGN_OPS.contains(&p) && !self.peek().nl_before => {
+                        self.assignable(&arg)?;
                         let pos = self.next().pos;
                         Expr::Assign {
                             op: p,
@@ -1167,9 +1223,7 @@ impl Parser {
                     ));
                 }
                 if ASSIGN_OPS.contains(&p) {
-                    if matches!(lhs, Expr::Ternary { .. }) {
-                        return Err(self.unexpected("end of statement: a conditional cannot be assigned to"));
-                    }
+                    self.assignable(&lhs)?;
                     let pos = self.next().pos;
                     let value = self.expr_stmt()?;
                     return Ok(Expr::Assign {
@@ -1182,6 +1236,24 @@ impl Parser {
             }
         }
         Ok(lhs)
+    }
+
+    /// At an assignment operator: whether `target` can be assigned to.
+    /// `['a' = 1]` and `a || b = 'x'` do not compile.
+    fn assignable(&self, target: &Expr) -> PResult<()> {
+        let what = match target {
+            Expr::Ident { .. } | Expr::Prop { .. } | Expr::Index { .. } | Expr::List { .. } => return Ok(()),
+            Expr::Str { .. } => "a string",
+            Expr::Num { .. } => "a number",
+            Expr::Call { .. } => "the result of a call",
+            Expr::Ternary { .. } => "a conditional",
+            _ => "an expression",
+        };
+        let op = self.peek().describe();
+        Err(Diagnostic::error(
+            self.peek().pos,
+            format!("Unexpected {op}: {what} cannot be assigned to"),
+        ))
     }
 
     fn ternary(&mut self) -> PResult<Expr> {
@@ -1347,6 +1419,10 @@ impl Parser {
                 }
                 TokKind::Punct(p @ ("." | "?." | "*." | ".&" | ".@" | "??.")) => {
                     self.next();
+                    // `a?.@b` reads the field itself.
+                    if matches!(*p, "." | "?." | "*.") {
+                        self.eat("@");
+                    }
                     // A member named in parentheses. Groovy 2.4 compiles a
                     // name or a plain string there as the member's name:
                     // `this.(echo)` and `this.('echo')` are `this.echo`. Any
@@ -1405,7 +1481,7 @@ impl Parser {
                         pos,
                     };
                 }
-                TokKind::Punct("[") if !t.nl_before || self.in_group => {
+                TokKind::Punct("[") if (!t.nl_before || self.in_group) && !self.empty_map_ahead() => {
                     self.next();
                     let index = self.grouped(true, |p| {
                         let mut index = Vec::new();
@@ -1604,6 +1680,12 @@ impl Parser {
                     return Err(Diagnostic::error(
                         pos,
                         format!("Unexpected '{name}': a name cannot start with a digit"),
+                    ));
+                }
+                if PRIMITIVES.contains(&name.as_str()) && self.peek_at(1).is_punct("(") && (self.in_group || !self.peek_at(1).nl_before) {
+                    return Err(Diagnostic::error(
+                        pos,
+                        format!("Primitive type literal: {name} cannot be used as a method name"),
                     ));
                 }
                 self.next();
@@ -1852,6 +1934,10 @@ impl Parser {
                         }
                     }
                     TokKind::Punct(",") if depth == 0 => params.extend(name.take()),
+                    TokKind::Ident(n) if n == "in" => {
+                        self.i -= 1;
+                        return Err(self.unexpected("a parameter"));
+                    }
                     TokKind::Ident(n) if depth == 0 => name = Some(n),
                     _ => {}
                 }
@@ -2236,6 +2322,47 @@ mod tests {
         );
         assert_eq!(params("def f(a, b = g(1, 2), final int c) { }"), ["a", "b", "c"]);
         assert_eq!(params("@NonCPS\nparse(text) { }"), ["text"]);
+    }
+
+    #[test]
+    fn found_in_public_pipelines() {
+        ok("public static @Field X = []");
+        ok("{ -> echo 'x' }()");
+        ok("a?.@b");
+        ok("'a=b'.split(/=/)");
+        ok("submodules [:]");
+        ok("f(name: 'x', (key): 1)");
+        ok("def x = in.readLine()");
+        ok("def r(a = { x, y -> x + y }, b = { f 'x', y: 1 }) { a(1, 2) }");
+        ok("a.in /= 2");
+        ok("int\n(1)");
+        ok("Maven \"${m}\"");
+        ok("def x = Maven 'M3'");
+        ok("if ((a = b)) { }");
+        fails("node { def f(x) { } }");
+        for src in [
+            "['a' = 'b']",
+            "a || b = 'x'",
+            "f() = 1",
+            "if (a = b) { }",
+            "tools { Maven 'M3' }",
+            "def f(config[:]) { }",
+            "def f(a/b) { }",
+            "def f(a, b,) { }",
+            "def double(x) { }",
+            "boolean(name: 'x')",
+            "class A : B { }",
+            "def r(BufferedReader in) { }",
+            "def c = { in -> 1 }",
+            "def in = 1",
+            "f('a' + 'b': 1)",
+            "f((a).b: 1)",
+            "[a.b: 1]",
+            "return /=x/",
+        ] {
+            fails(src);
+        }
+        fails("def f() { def g() { } }");
     }
 
     #[test]
