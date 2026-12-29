@@ -58,3 +58,11 @@ none
 5:5 medium high pedantic input
 8:5 medium high pedantic input
 11:5 medium high pedantic input
+
+[tp10_map_used_otherwise]
+4:5 medium high pedantic input
+9:5 medium high pedantic input
+14:5 medium high pedantic input
+18:5 medium high pedantic input
+23:5 medium high pedantic input
+26:5 medium high pedantic input

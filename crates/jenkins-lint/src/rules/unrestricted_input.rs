@@ -4,7 +4,7 @@
 //! Without `submitter`, Jenkins lets any user answer, so an approval gate in
 //! front of a deployment keeps out nobody who can reach the build.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Confidence, Finding, Persona, Rule, Severity};
 use crate::ast::{visit, Arg, Expr, Node, Stmt};
@@ -17,7 +17,7 @@ pub static RULE: Rule = Rule {
 };
 
 pub fn check(stmts: &[Stmt]) -> Vec<Finding> {
-    let maps = declared_maps(stmts);
+    let maps = trusted_maps(stmts);
     let mut findings = Vec::new();
     visit(stmts, &mut |node| {
         // A call, not a variable named `input`.
@@ -40,10 +40,8 @@ pub fn check(stmts: &[Stmt]) -> Vec<Finding> {
                 section.args.iter().any(|a| match a {
                     Arg::Named { key, value, .. } => key == "submitter" && !is_blank(value),
                     Arg::Pos(map @ Expr::Map { .. }) => has_submitter(map),
-                    // A variable that every declaration sets to a Map with a submitter.
-                    Arg::Pos(Expr::Ident { name, .. }) => maps
-                        .get(name.as_str())
-                        .is_some_and(|values| values.iter().all(|v| v.is_some_and(has_submitter))),
+                    // A Map variable that the file only passes to input.
+                    Arg::Pos(Expr::Ident { name, .. }) => maps.contains(name.as_str()),
                     Arg::Pos(_) => false,
                 }),
                 "input message: '...', submitter: 'release-managers'",
@@ -87,49 +85,68 @@ fn is_blank(e: &Expr) -> bool {
 }
 
 /// A Map of arguments with a `submitter` that restricts who may approve.
+/// A later `submitter` or a spread such as `*: defaults` may replace it, so
+/// the last of them decides.
 fn has_submitter(map: &Expr) -> bool {
     let Expr::Map { entries, .. } = map else { return false };
-    entries
-        .iter()
-        .any(|(key, value)| matches!(key, Expr::Str { value: k, .. } if k == "submitter") && !is_blank(value))
+    let mut restricted = false;
+    for (key, value) in entries {
+        match key {
+            Expr::Str { value: k, .. } if k == "submitter" => restricted = !is_blank(value),
+            Expr::Ident { name, .. } if name == "*" => restricted = false,
+            _ => {}
+        }
+    }
+    restricted
 }
 
-/// The values that each name is declared or assigned with, `Some` for a
-/// Map and `None` for anything else, so that a name counts as a Map only
-/// when it is never set to anything else. Changing one of its entries, as in
-/// `gate.submitter = ''` or `gate.remove('submitter')`, counts as `None`.
-fn declared_maps(stmts: &[Stmt]) -> HashMap<&str, Vec<Option<&Expr>>> {
-    let mut maps: HashMap<&str, Vec<Option<&Expr>>> = HashMap::new();
-    visit(stmts, &mut |node| match node {
-        Node::Stmt(Stmt::Decl { names, value, .. }) => {
-            for name in names {
-                let map = match value {
-                    Some(v @ Expr::Map { .. }) if names.len() == 1 => Some(v),
-                    _ => None,
-                };
-                maps.entry(name.as_str()).or_default().push(map);
+/// The variables that hold a Map of `input` arguments with a submitter,
+/// trusted only when the file does nothing else with them: every
+/// declaration of the name is such a Map, every other use of it is an
+/// argument of `input`, and no parameter has the same name. Anything else,
+/// such as `gate.submitter = ''`, `gate << [submitter: '']` or
+/// `def copy = gate`, could change what `input` gets.
+fn trusted_maps(stmts: &[Stmt]) -> HashSet<&str> {
+    let mut params = HashSet::new();
+    let mut decls: HashMap<&str, Vec<Option<&Expr>>> = HashMap::new();
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    let mut input_args: HashMap<&str, usize> = HashMap::new();
+    let mut bodies = vec![stmts];
+    while let Some(body) = bodies.pop() {
+        visit(body, &mut |node| match node {
+            Node::Stmt(Stmt::Class { body, .. }) => bodies.push(body),
+            Node::Stmt(Stmt::MethodDef { params: p, .. }) | Node::Expr(Expr::Closure { params: p, .. }) => {
+                params.extend(p.iter().map(String::as_str));
             }
-        }
-        Node::Expr(Expr::Assign { op, target, value, .. }) => match target.as_ref() {
-            Expr::Ident { name, .. } => {
-                let map = (*op == "=" && matches!(value.as_ref(), Expr::Map { .. })).then_some(value.as_ref());
-                maps.entry(name.as_str()).or_default().push(map);
+            Node::Stmt(Stmt::Decl { names, value, .. }) => {
+                for name in names {
+                    let map = match value {
+                        Some(v @ Expr::Map { .. }) if names.len() == 1 => Some(v),
+                        _ => None,
+                    };
+                    decls.entry(name.as_str()).or_default().push(map);
+                }
             }
-            Expr::Prop { obj, .. } | Expr::Index { obj, .. } => {
-                if let Expr::Ident { name, .. } = obj.as_ref() {
-                    maps.entry(name.as_str()).or_default().push(None);
+            Node::Expr(Expr::Ident { name, .. }) => *uses.entry(name.as_str()).or_default() += 1,
+            Node::Expr(e @ Expr::Call { .. }) => {
+                let Some(section) = e.section() else { return };
+                if section.name != "input" {
+                    return;
+                }
+                for arg in section.args {
+                    if let Arg::Pos(Expr::Ident { name, .. }) = arg {
+                        *input_args.entry(name.as_str()).or_default() += 1;
+                    }
                 }
             }
             _ => {}
-        },
-        Node::Expr(Expr::Call { callee, .. }) => {
-            if let Expr::Prop { obj, name: method, .. } = callee.as_ref() {
-                if let (Expr::Ident { name, .. }, "put" | "putAll" | "remove" | "clear") = (obj.as_ref(), method.as_str()) {
-                    maps.entry(name.as_str()).or_default().push(None);
-                }
-            }
-        }
-        _ => {}
-    });
-    maps
+        });
+    }
+    decls
+        .into_iter()
+        .filter(|(name, values)| {
+            !params.contains(name) && values.iter().all(|v| v.is_some_and(has_submitter)) && uses.get(name) == input_args.get(name)
+        })
+        .map(|(name, _)| name)
+        .collect()
 }
